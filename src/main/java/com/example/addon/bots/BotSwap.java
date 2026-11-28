@@ -1,39 +1,32 @@
 package com.example.addon.bots;
 
 import com.example.addon.AddonTemplate;
+import com.example.addon.bots.real.BotSession;
+import com.example.addon.bots.real.BotSessions;
 import meteordevelopment.meteorclient.gui.GuiThemes;
 import meteordevelopment.meteorclient.gui.tabs.Tabs;
-import meteordevelopment.meteorclient.systems.accounts.Account;
-import meteordevelopment.meteorclient.systems.accounts.types.CrackedAccount;
 import meteordevelopment.meteorclient.utils.Utils;
-import meteordevelopment.meteorclient.utils.network.MeteorExecutor;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.gui.screen.TitleScreen;
-import net.minecraft.client.gui.screen.multiplayer.ConnectScreen;
-import net.minecraft.client.gui.screen.multiplayer.MultiplayerScreen;
-import net.minecraft.client.network.ServerAddress;
-import net.minecraft.client.network.ServerInfo;
-import net.minecraft.client.session.Session;
-import net.minecraft.client.world.ClientWorld;
 import net.minecraft.text.Text;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Вход в бота и возврат обратно.
+ * Вход в бота и возврат обратно БЕЗ перезахода вашего клиента.
  *
- * Настоящий клиент Minecraft не умеет держать два мира сразу, а Meteor и Baritone работают только с одним
- * клиентским игроком. Поэтому «вход» сделан как обмен телами:
- *  - .bot X meteor : headless-бот X отключается, ваш клиент перезаходит на сервер под ником X
- *                    (полноценная ванильная физика, Meteor, Baritone, инвентарь), открывается GUI Meteor,
- *                    а ваш прежний ник остаётся на сервере как headless-бот и стоит на месте;
- *  - .bot back     : ваш прежний ник снова становится клиентом, а X опять превращается в headless-бота.
+ * Боты остаются headless (своя физика, свои чанки, loop, mute — как раньше). Только на время, пока вы «внутри»,
+ * бот перезаходит как настоящая клиентская сессия ({@link BotSession}); в неё подменяются мир, игрок
+ * и менеджер в MinecraftClient, а ваша сессия паркуется и продолжает жить на сервере. После .bot back
+ * сессия бота закрывается, и он снова заходит как headless-бот. Meteor и Baritone видят бота как mc.player.
  * Включённые модули Meteor запоминаются отдельно для каждого бота (см. {@link BotModules}).
- * Работает на offline-mode серверах (там ник однозначно задаёт игрока и его сохранённое состояние).
+ * Работает на offline-mode серверах.
  */
 public final class BotSwap {
     private BotSwap() {}
+
+    /** Сколько ждать, пока сессия бота зайдёт в игру (тики). */
+    private static final int ENTER_TIMEOUT_TICKS = 20 * 40;
 
     private static final class Task {
         int left;
@@ -43,18 +36,15 @@ public final class BotSwap {
 
     private static final List<Task> TASKS = new ArrayList<>();
 
-    private static Session originSession;
-    private static String originName;
-    private static String originAddress;
-    private static String botNick;
+    private static String botNick;     // бот, в котором вы сейчас
     private static String botAddress;
+    private static String originName;
     private static boolean busy;
 
-    // Действие «когда НОВЫЙ мир загрузился» (модули нельзя включать, пока нет игрока).
-    private static Runnable onReady;
-    private static ClientWorld worldAtSwitch;
-    private static int readyStable;
-    private static int readyTimeout;
+    // Ожидание готовности сессии бота перед входом
+    private static String waitNick;
+    private static boolean waitGui;
+    private static int waited;
 
     private static MinecraftClient mc() { return MinecraftClient.getInstance(); }
 
@@ -83,38 +73,16 @@ public final class BotSwap {
             }
         }
 
-        if (onReady != null) {
-            MinecraftClient c = mc();
-            if (--readyTimeout <= 0) {
-                onReady = null;
-                say("мир так и не загрузился вовремя: модули/GUI не применены");
-            } else if (c.world != null && c.world != worldAtSwitch && c.player != null
-                && c.getNetworkHandler() != null && c.currentScreen == null) {
-                // Ждём ~1 секунду стабильного состояния после закрытия экрана загрузки.
-                if (++readyStable >= 20) {
-                    Runnable r = onReady;
-                    onReady = null;
-                    try {
-                        r.run();
-                    } catch (Throwable e) {
-                        AddonTemplate.LOG.warn("[BotSwap] ready action failed", e);
-                    }
-                }
-            } else {
-                readyStable = 0;
-            }
+        if (waitNick != null) {
+            pollEnter();
+        } else if (botNick != null && !busy && !BotSessions.isEntered()) {
+            // Вас вернуло из бота само (кик бота, обрыв): восстанавливаем модули и возвращаем бота в headless.
+            say("бот " + botNick + " отключился, вы вернулись в свою сессию");
+            leaveAndRestore();
         }
     }
 
     private static void after(int ticks, Runnable r) { TASKS.add(new Task(ticks, r)); }
-
-    /** Выполнить r, когда клиент зайдёт в новый мир (отличный от текущего). */
-    private static void armReady(Runnable r) {
-        worldAtSwitch = mc().world;
-        onReady = r;
-        readyStable = 0;
-        readyTimeout = 20 * 90;
-    }
 
     private static void say(String msg) {
         AddonTemplate.LOG.info("[BotSwap] {}", msg);
@@ -184,7 +152,11 @@ public final class BotSwap {
         return enter(nick, false);
     }
 
-    /** Возвращает null при успехе, иначе текст ошибки. */
+    /**
+     * Начинает вход: headless-бот отключается, его ник занимает настоящая сессия, и как только она
+     * зайдёт в игру, вы переключаетесь на неё (ваш клиент не перезаходит).
+     * Возвращает null, если вход начат, иначе текст ошибки.
+     */
     public static String enter(String nick, boolean openGui) {
         if (busy) return "идёт переключение, подождите пару секунд";
         if (botNick != null) return "вы уже внутри бота " + botNick + ": сначала .bot back";
@@ -192,86 +164,116 @@ public final class BotSwap {
         Bot bot = BotManager.INSTANCE.get(nick);
         if (bot == null) return "бот не найден: " + nick;
 
-        Session cur = mc().getSession();
-        String me = cur.getUsername();
+        MinecraftClient c = mc();
+        String me = c.getSession().getUsername();
         if (me.equalsIgnoreCase(bot.name)) return "это ваш текущий ник";
-
-        ServerInfo here = mc().getCurrentServerEntry();
-        originSession = cur;
-        originName = me;
-        originAddress = here != null ? here.address : null;
-        botNick = bot.name;
-        botAddress = bot.address;
-        busy = true;
+        if (c.player == null || c.world == null || c.getNetworkHandler() == null) return "сначала зайдите на сервер или в мир";
 
         final String name = bot.name;
         final String addr = bot.address;
-        final boolean keepBody = originAddress != null
-            && originAddress.equalsIgnoreCase(addr)
-            && BotManager.validNick(me);
-        final String body = me;
+        busy = true;
+        originName = me;
+        botAddress = addr;
+        waitNick = name;
+        waitGui = openGui;
+        waited = 0;
 
-        // Запоминаем ваши модули и, когда мир бота загрузится, включаем набор бота (+ открываем GUI).
-        BotModules.rememberOrigin();
-        armReady(() -> {
-            int n = BotModules.applyForBot(name);
-            say("вы в боте " + name + " (модулей включено: " + n + "). Baritone: .bot " + name + " baritone <команда> или #команда в чате");
-            if (openGui) after(2, BotSwap::openGui);
-        });
-
-        // 1) освобождаем ник бота
+        // 1) освобождаем ник: headless-бот отключается
         BotManager.INSTANCE.suspend(name);
 
-        // 2) меняем сессию и заходим этим ником настоящим клиентом
-        after(10, () -> MeteorExecutor.execute(() -> {
-            try {
-                new CrackedAccount(name).login();
-                mc().execute(() -> connectReal(addr, name));
-            } catch (Throwable t) {
-                AddonTemplate.LOG.warn("[BotSwap] enter failed", t);
-                mc().execute(() -> rollbackEnter(name, addr));
-            }
-        }));
-
-        // 3) прежний ник остаётся на сервере телом-ботом
-        if (keepBody) {
-            after(70, () -> {
-                String err = BotManager.INSTANCE.connect(body, addr);
-                if (err != null) say("не удалось оставить тело " + body + ": " + err);
-                busy = false;
-            });
-        } else {
-            after(70, () -> busy = false);
-        }
+        // 2) немного позже ник занимает настоящая сессия
+        after(10, () -> {
+            String err = BotSessions.start(name, addr);
+            if (err != null) rollback(name, err);
+        });
         say("вхожу в бота " + name + " ...");
         return null;
     }
 
-    private static void rollbackEnter(String name, String addr) {
-        Session s = originSession;
-        botNick = null;
+    /** Опрашивает сессию бота и, когда она в игре, переключает вас на неё. */
+    private static void pollEnter() {
+        final String nick = waitNick;
+        if (++waited > ENTER_TIMEOUT_TICKS) {
+            rollback(nick, "сессия бота не зашла в игру вовремя");
+            return;
+        }
+
+        BotSession s = findSession(nick);
+        if (s == null) return; // сессия ещё не создана (ждём освобождения ника)
+        if (s.isFinished()) {
+            rollback(nick, "бот не смог зайти (" + s.state + ")");
+            return;
+        }
+        if (s.state != Bot.State.ONLINE) return;
+
+        MinecraftClient c = mc();
+        if (c.player == null || c.world == null || c.getNetworkHandler() == null) return;
+
+        BotModules.rememberOrigin();
+        String err = BotSessions.enter(nick);
+        if (err != null) {
+            BotModules.forgetOrigin();
+            if (err.startsWith("бот ещё не в игре")) return; // ещё грузится, повторим на следующем тике
+            rollback(nick, err);
+            return;
+        }
+
+        final boolean gui = waitGui;
+        waitNick = null;
+        botNick = s.nick;
         busy = false;
-        TASKS.clear();
-        onReady = null;
+        int n = 0;
+        try {
+            n = BotModules.applyForBot(s.nick);
+        } catch (Throwable t) {
+            AddonTemplate.LOG.warn("[BotSwap] apply modules failed", t);
+        }
+        say("вы в боте " + s.nick + " (модулей включено: " + n + "). Вернуться: .bot back. Baritone: .bot " + s.nick + " baritone <команда> или #команда в чате");
+        if (gui) after(2, BotSwap::openGui);
+    }
+
+    private static BotSession findSession(String nick) {
+        for (BotSession s : BotSessions.all()) {
+            if (s.nick.equalsIgnoreCase(nick)) return s;
+        }
+        return null;
+    }
+
+    /** Вход не удался: закрываем сессию и возвращаем бота в headless. */
+    private static void rollback(String nick, String why) {
+        final String addr = botAddress;
+        waitNick = null;
+        botNick = null;
+        BotSessions.stop(nick);
         BotModules.forgetOrigin();
-        if (s != null) MeteorExecutor.execute(() -> Account.setSession(s));
-        BotManager.INSTANCE.connect(name, addr);
-        say("не удалось войти в бота " + name);
+        say("не удалось войти в бота " + nick + ": " + why);
+        restoreHeadless(nick, addr);
+    }
+
+    /** Через полсекунды снова запускает бота как headless (пока ждём, ник занят закрывающейся сессией). */
+    private static void restoreHeadless(String nick, String addr) {
+        busy = true;
+        after(30, () -> {
+            String err = BotManager.INSTANCE.connect(nick, addr);
+            if (err != null) say("не удалось вернуть бота " + nick + ": " + err);
+            busy = false;
+        });
     }
 
     // ---------------------------------------------------------------- back
 
     /** Возвращает null при успехе, иначе текст ошибки. */
     public static String back() {
+        if (waitNick != null) return "идёт вход в бота, подождите пару секунд";
         if (busy) return "идёт переключение, подождите пару секунд";
         if (botNick == null) return "вы не внутри бота";
+        leaveAndRestore();
+        return null;
+    }
 
-        busy = true;
+    private static void leaveAndRestore() {
         final String nick = botNick;
         final String addr = botAddress;
-        final String name = originName;
-        final Session session = originSession;
-        final String backAddr = originAddress;
 
         // Пока мы ещё внутри бота: сохранить его набор модулей.
         try {
@@ -280,53 +282,19 @@ public final class BotSwap {
             AddonTemplate.LOG.warn("[BotSwap] save modules failed", t);
         }
 
-        // Когда вернёмся в свой мир — восстановить ваши модули.
-        if (backAddr != null) {
-            armReady(() -> {
-                BotModules.restoreOrigin();
-                say("вы снова " + name + ", ваши модули восстановлены");
-            });
-        } else {
-            BotModules.forgetOrigin();
+        BotSessions.leave();
+        botNick = null;
+
+        // Теперь вы снова в своём мире: вернуть ваши модули.
+        try {
+            BotModules.restoreOrigin();
+        } catch (Throwable t) {
+            AddonTemplate.LOG.warn("[BotSwap] restore modules failed", t);
         }
 
-        // 1) убираем тело прежнего ника (headless), если оно есть
-        BotManager.INSTANCE.remove(name);
-
-        // 2) возвращаем свою сессию и заходим обратно
-        after(20, () -> MeteorExecutor.execute(() -> {
-            try {
-                if (session != null) Account.setSession(session);
-                mc().execute(() -> {
-                    if (backAddr != null) {
-                        connectReal(backAddr, name);
-                    } else {
-                        mc().disconnect(Text.literal("back"));
-                    }
-                });
-            } catch (Throwable t) {
-                AddonTemplate.LOG.warn("[BotSwap] back failed", t);
-            }
-        }));
-
-        // 3) бот снова headless
-        after(100, () -> {
-            String err = BotManager.INSTANCE.connect(nick, addr);
-            if (err != null) say("не удалось вернуть бота " + nick + ": " + err);
-            botNick = null;
-            originSession = null;
-            busy = false;
-        });
-        say("возвращаюсь в " + name + " ...");
-        return null;
-    }
-
-    // ---------------------------------------------------------------- helpers
-
-    private static void connectReal(String address, String label) {
-        MinecraftClient c = mc();
-        ServerAddress sa = ServerAddress.parse(address);
-        ServerInfo info = new ServerInfo(label, address, ServerInfo.ServerType.OTHER);
-        ConnectScreen.connect(new MultiplayerScreen(new TitleScreen()), c, sa, info, false, null);
+        // Сессия бота закрывается, бот снова становится headless (с физикой, как раньше).
+        BotSessions.stop(nick);
+        restoreHeadless(nick, addr);
+        say("вы снова в своёй сессии, ваши модули восстановлены; бот " + nick + " снова зайдёт как headless");
     }
 }
