@@ -4,6 +4,7 @@ import com.example.addon.AddonTemplate;
 import com.example.addon.gui.BotsTab;
 import meteordevelopment.meteorclient.gui.GuiThemes;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.GameMenuScreen;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +35,11 @@ public final class BotService {
     private static final List<Task> TASKS = new ArrayList<>();
     private static Pending pending;
 
+    /** Отменяет команду Baritone, ждущую входа в бота. */
+    public static void cancelPending() {
+        pending = null;
+    }
+
     /** Выполнить r через ticks клиентских тиков (на главном потоке). */
     public static void later(int ticks, Runnable r) {
         TASKS.add(new Task(ticks, r));
@@ -61,7 +67,14 @@ public final class BotService {
 
         b.log.add("baritone: " + command.trim());
 
+        boolean stop = BotBaritone.strip(command).equalsIgnoreCase("stop");
+        if (stop && pending != null && pending.nick.equalsIgnoreCase(nick)) {
+            pending = null;
+            return null;
+        }
         if (BotSwap.isInside(nick)) return BotSwap.baritone(nick, command);
+        // У headless-бота Baritone не работает, поэтому ради stop в него не входим.
+        if (stop) return "Baritone за бота " + nick + " не запущен";
         if (BotSwap.isInside()) return "вы внутри бота " + BotSwap.insideNick() + ": сначала .bot back";
         if (pending != null) return "уже жду входа в бота " + pending.nick + ", подождите";
 
@@ -103,7 +116,7 @@ public final class BotService {
         boolean ready = BotSwap.isInside(p.nick)
             && c.world != null
             && c.player != null
-            && c.currentScreen == null
+            && (c.currentScreen == null || c.currentScreen instanceof GameMenuScreen)
             && c.getNetworkHandler() != null
             && c.player.getName().getString().equalsIgnoreCase(p.nick);
         if (!ready) {
