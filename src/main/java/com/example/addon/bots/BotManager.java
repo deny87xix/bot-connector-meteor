@@ -3,17 +3,26 @@ package com.example.addon.bots;
 import com.example.addon.AddonTemplate;
 import com.example.addon.bots.net.BotConnector;
 import com.example.addon.bots.store.BotProfileStore;
+import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.orbit.EventHandler;
 import meteordevelopment.orbit.EventPriority;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.DisconnectedScreen;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.screen.TitleScreen;
+import net.minecraft.client.gui.screen.multiplayer.MultiplayerScreen;
+import net.minecraft.client.gui.screen.world.SelectWorldScreen;
 import net.minecraft.network.ClientConnection;
 import net.minecraft.network.packet.s2c.play.GameMessageS2CPacket;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
@@ -30,6 +39,14 @@ public class BotManager {
 
     /** Общий выключатель чата всех ботов (не сохраняется между запусками игры). */
     private volatile boolean muteAll;
+
+    /** Задачи сетевых потоков для главного. Очередь своя: MinecraftClient при выходе из мира отбрасывает свои задачи. */
+    private final Queue<Runnable> mainTasks = new ConcurrentLinkedQueue<>();
+
+    /** Вы вышли из мира не по инициативе аддона: ждём, это смена сервера на прокси или настоящее отключение. */
+    private boolean leftWorld;
+
+    public void runOnTick(Runnable r) { mainTasks.add(r); }
 
     private static String key(String nick) { return nick.toLowerCase(); }
 
@@ -202,17 +219,69 @@ public class BotManager {
 
     /** Ручное отключение: loop такого бота не переподключает. */
     private void close(Bot b) {
-        b.userStopped = true;
-        ClientConnection c = b.connection;
-        if (c != null && c.isOpen()) {
-            try { c.disconnect(net.minecraft.text.Text.literal("bot removed")); } catch (Throwable ignored) {}
+        // synchronized вместе с BotConnector.run: поток подключения не должен «оживить» остановленного бота
+        synchronized (b) {
+            b.userStopped = true;
+            ClientConnection c = b.connection;
+            if (c != null && c.isOpen()) {
+                try { c.disconnect(net.minecraft.text.Text.literal("bot removed")); } catch (Throwable ignored) {}
+            }
+            b.set(Bot.State.DISCONNECTED, "отключён");
         }
-        b.set(Bot.State.DISCONNECTED, "отключён");
+    }
+
+    // ------------------------------------------------------------------ вы отключились от сервера
+
+    /** Выключает всех ботов и отменяет отложенное: вход в бота, команду Baritone, loop. */
+    public void shutdownAll(String reason) {
+        leftWorld = false;
+        BotService.cancelPending();
+        BotSwap.onServerLeft();
+        int n = 0;
+        for (Bot b : all()) {
+            ClientConnection c = b.connection;
+            if (b.isActive() || (c != null && c.isOpen())) {
+                b.log.add("выключаю: " + reason);
+                close(b);
+                n++;
+            } else {
+                b.userStopped = true; // чтобы loop не поднял его снова
+            }
+        }
+        AddonTemplate.LOG.info("[Bots] shutdown ({}), stopped: {}", reason, n);
+    }
+
+    @EventHandler
+    private void onGameLeft(GameLeftEvent event) {
+        if (!BotSwap.isLeavingOnPurpose()) leftWorld = true;
+    }
+
+    /** На прокси GameLeftEvent приходит и при смене сервера, поэтому смотрим, где вы оказались. */
+    private void checkLeftWorld() {
+        if (!leftWorld) return;
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc.world != null) {
+            leftWorld = false;
+            return;
+        }
+        Screen s = mc.currentScreen;
+        if (s instanceof DisconnectedScreen || s instanceof TitleScreen
+            || s instanceof MultiplayerScreen || s instanceof SelectWorldScreen) {
+            shutdownAll("вы отключились от сервера");
+        }
     }
 
     /** Тикаем соединения ботов: физика + flush + обработка закрытия, затем автоперезаход (loop). */
     @EventHandler
     private void onTick(TickEvent.Pre event) {
+        for (Runnable r; (r = mainTasks.poll()) != null; ) {
+            try {
+                r.run();
+            } catch (Throwable t) {
+                AddonTemplate.LOG.warn("[Bots] task failed", t);
+            }
+        }
+        checkLeftWorld();
         BotSwap.tick();
         BotService.tick();
 
@@ -223,8 +292,12 @@ public class BotManager {
                 if (c.isOpen()) {
                     BotConnector.tick(b);
                     c.tick();
-                } else {
+                } else if (!c.isChannelAbsent()) {
+                    // Закрытое соединение обрабатываем один раз: повторные вызовы каждый тик засоряют лог игры.
                     c.handleDisconnection();
+                    if (b.isActive()) b.set(Bot.State.DISCONNECTED, "соединение закрыто");
+                    b.connection = null;
+                    b.sim = null;
                 }
             } catch (Throwable t) {
                 AddonTemplate.LOG.warn("[Bot {}] tick error: {}", b.name, t.toString());
@@ -268,6 +341,17 @@ public class BotManager {
     }
 
     /**
+     * Исходящие пакеты ботов Meteor тоже показывает всем модулям: NoFall, Blink и другие меняли или перехватывали бы
+     * пакеты бота. Отменяем событие и отправляем пакет напрямую.
+     */
+    @EventHandler(priority = EventPriority.HIGHEST + 100)
+    private void onPacketSend(PacketEvent.Send event) {
+        if (botOf(event.connection) == null) return;
+        event.cancel();
+        event.sendSilently(event.packet);
+    }
+
+    /**
      * Meteor шлёт PacketEvent.Receive для ВСЕХ соединений, и его модули (например, ServerCommand) приводят
      * слушатель соединения к классу ClientPlayNetworkHandler -> ClassCastException -> «invalid packet».
      * Поэтому пакеты ботов перехватываем первыми: отдаём их слушателю бота сами и отменяем событие,
@@ -276,7 +360,8 @@ public class BotManager {
      * Если чат бота отключён (лично или общим выключателем), сообщение сервера в логе остаётся,
      * а слушателю бота не передаётся, то есть в ваш чат не попадает.
      */
-    @EventHandler(priority = EventPriority.HIGHEST)
+    // Выше PacketCanceller и PacketLogger (HIGHEST + 1): ваши модули не должны трогать пакеты ботов.
+    @EventHandler(priority = EventPriority.HIGHEST + 100)
     private void onPacketReceive(PacketEvent.Receive event) {
         Bot bot = botOf(event.connection);
         if (bot == null) return;
