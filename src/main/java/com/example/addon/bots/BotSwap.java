@@ -2,12 +2,15 @@ package com.example.addon.bots;
 
 import com.example.addon.AddonTemplate;
 import meteordevelopment.meteorclient.gui.GuiThemes;
+import meteordevelopment.meteorclient.gui.tabs.TabScreen;
 import meteordevelopment.meteorclient.gui.tabs.Tabs;
 import meteordevelopment.meteorclient.systems.accounts.Account;
 import meteordevelopment.meteorclient.systems.accounts.types.CrackedAccount;
-import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.meteorclient.utils.network.MeteorExecutor;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.DisconnectedScreen;
+import net.minecraft.client.gui.screen.GameMenuScreen;
+import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.TitleScreen;
 import net.minecraft.client.gui.screen.multiplayer.ConnectScreen;
 import net.minecraft.client.gui.screen.multiplayer.MultiplayerScreen;
@@ -49,6 +52,16 @@ public final class BotSwap {
     private static String botNick;
     private static String botAddress;
     private static boolean busy;
+    /** Аддон сам выходит из мира: это не «отключение от сервера». */
+    private static boolean leaving;
+    /** Настоящий клиент сейчас заходит на сервер. */
+    private static boolean connecting;
+    /** Сейчас включён набор модулей бота, а не ваш. */
+    private static boolean botModulesActive;
+    /** Тело-бот с вашим ником, которого создал аддон. */
+    private static String bodyNick;
+    /** Растёт при отмене: уже запущенные фоновые шаги входа/выхода после этого ничего не делают. */
+    private static int generation;
 
     // Действие «когда НОВЫЙ мир загрузился» (модули нельзя включать, пока нет игрока).
     private static Runnable onReady;
@@ -59,6 +72,8 @@ public final class BotSwap {
     private static MinecraftClient mc() { return MinecraftClient.getInstance(); }
 
     public static boolean isInside() { return botNick != null; }
+
+    public static boolean isLeavingOnPurpose() { return leaving; }
 
     public static boolean isInside(String nick) { return botNick != null && botNick.equalsIgnoreCase(nick); }
 
@@ -83,13 +98,16 @@ public final class BotSwap {
             }
         }
 
+        if (connecting) checkConnect();
+
         if (onReady != null) {
             MinecraftClient c = mc();
             if (--readyTimeout <= 0) {
                 onReady = null;
                 say("мир так и не загрузился вовремя: модули/GUI не применены");
             } else if (c.world != null && c.world != worldAtSwitch && c.player != null
-                && c.getNetworkHandler() != null && c.currentScreen == null) {
+                && c.getNetworkHandler() != null
+                && (c.currentScreen == null || c.currentScreen instanceof GameMenuScreen)) {
                 // Ждём ~1 секунду стабильного состояния после закрытия экрана загрузки.
                 if (++readyStable >= 20) {
                     Runnable r = onReady;
@@ -106,6 +124,50 @@ public final class BotSwap {
         }
     }
 
+    /** Заход под другим ником не удался (кик, ошибка или Cancel): откатываемся и выключаем ботов. */
+    private static void checkConnect() {
+        MinecraftClient c = mc();
+        if (c.world != null) {
+            connecting = false;
+            return;
+        }
+        Screen s = c.currentScreen;
+        if (s instanceof DisconnectedScreen || s instanceof MultiplayerScreen || s instanceof TitleScreen) {
+            connecting = false;
+            say("не удалось зайти на сервер: боты выключены");
+            BotManager.INSTANCE.shutdownAll("не удалось зайти на сервер");
+        }
+    }
+
+    /** Вы отключились от сервера: забываем вход в бота и возвращаем ваши сессию и модули. */
+    static void onServerLeft() {
+        generation++;
+        TASKS.clear();
+        onReady = null;
+        connecting = false;
+        busy = false;
+
+        try {
+            if (botModulesActive) {
+                if (botNick != null) BotModules.saveBot(botNick);
+                BotModules.restoreOrigin();
+            } else {
+                BotModules.forgetOrigin();
+            }
+        } catch (Throwable t) {
+            AddonTemplate.LOG.warn("[BotSwap] restore modules failed", t);
+        }
+        botModulesActive = false;
+        if (botNick == null) return;
+
+        if (bodyNick != null) BotManager.INSTANCE.remove(bodyNick);
+        Session s = originSession;
+        if (s != null) MeteorExecutor.execute(() -> Account.setSession(s));
+        botNick = null;
+        originSession = null;
+        bodyNick = null;
+    }
+
     private static void after(int ticks, Runnable r) { TASKS.add(new Task(ticks, r)); }
 
     /** Выполнить r, когда клиент зайдёт в новый мир (отличный от текущего). */
@@ -120,7 +182,7 @@ public final class BotSwap {
         AddonTemplate.LOG.info("[BotSwap] {}", msg);
         MinecraftClient c = mc();
         c.execute(() -> {
-            if (c.inGameHud != null) c.inGameHud.getChatHud().addMessage(Text.literal("§7[Bots] §f" + msg));
+            if (c.inGameHud != null && c.player != null) c.inGameHud.getChatHud().addMessage(Text.literal("§7[Bots] §f" + msg));
         });
     }
 
@@ -171,7 +233,12 @@ public final class BotSwap {
 
     private static void openGui() {
         try {
-            if (Utils.canOpenGui()) Tabs.get().getFirst().openScreen(GuiThemes.get());
+            MinecraftClient c = mc();
+            // Utils.canOpenGui() в мире требует пустой экран, а кнопка на вкладке Bots жмётся из самого GUI Meteor.
+            Screen s = c.currentScreen;
+            if (c.world != null && (s == null || s instanceof TabScreen || s instanceof GameMenuScreen)) {
+                Tabs.get().getFirst().openScreen(GuiThemes.get());
+            }
         } catch (Throwable t) {
             AddonTemplate.LOG.warn("[BotSwap] open GUI failed", t);
         }
@@ -203,6 +270,8 @@ public final class BotSwap {
         botNick = bot.name;
         botAddress = bot.address;
         busy = true;
+        bodyNick = null;
+        botModulesActive = false;
 
         final String name = bot.name;
         final String addr = bot.address;
@@ -210,11 +279,13 @@ public final class BotSwap {
             && originAddress.equalsIgnoreCase(addr)
             && BotManager.validNick(me);
         final String body = me;
+        final int gen = generation;
 
         // Запоминаем ваши модули и, когда мир бота загрузится, включаем набор бота (+ открываем GUI).
         BotModules.rememberOrigin();
         armReady(() -> {
             int n = BotModules.applyForBot(name);
+            botModulesActive = true;
             say("вы в боте " + name + " (модулей включено: " + n + "). Baritone: .bot " + name + " baritone <команда> или #команда в чате");
             if (openGui) after(2, BotSwap::openGui);
         });
@@ -226,10 +297,15 @@ public final class BotSwap {
         after(10, () -> MeteorExecutor.execute(() -> {
             try {
                 new CrackedAccount(name).login();
-                mc().execute(() -> connectReal(addr, name));
+                mc().execute(() -> {
+                    if (gen == generation) connectReal(addr, name);
+                    else MeteorExecutor.execute(() -> Account.setSession(cur)); // вход отменён: вернуть вашу сессию
+                });
             } catch (Throwable t) {
                 AddonTemplate.LOG.warn("[BotSwap] enter failed", t);
-                mc().execute(() -> rollbackEnter(name, addr));
+                mc().execute(() -> {
+                    if (gen == generation) rollbackEnter(name, addr);
+                });
             }
         }));
 
@@ -238,6 +314,7 @@ public final class BotSwap {
             after(70, () -> {
                 String err = BotManager.INSTANCE.connect(body, addr);
                 if (err != null) say("не удалось оставить тело " + body + ": " + err);
+                else bodyNick = body;
                 busy = false;
             });
         } else {
@@ -253,6 +330,8 @@ public final class BotSwap {
         busy = false;
         TASKS.clear();
         onReady = null;
+        connecting = false;
+        BotService.cancelPending();
         BotModules.forgetOrigin();
         if (s != null) MeteorExecutor.execute(() -> Account.setSession(s));
         BotManager.INSTANCE.connect(name, addr);
@@ -272,10 +351,11 @@ public final class BotSwap {
         final String name = originName;
         final Session session = originSession;
         final String backAddr = originAddress;
+        final int gen = generation;
 
         // Пока мы ещё внутри бота: сохранить его набор модулей.
         try {
-            BotModules.saveBot(nick);
+            if (botModulesActive) BotModules.saveBot(nick);
         } catch (Throwable t) {
             AddonTemplate.LOG.warn("[BotSwap] save modules failed", t);
         }
@@ -284,24 +364,28 @@ public final class BotSwap {
         if (backAddr != null) {
             armReady(() -> {
                 BotModules.restoreOrigin();
+                botModulesActive = false;
                 say("вы снова " + name + ", ваши модули восстановлены");
             });
-        } else {
-            BotModules.forgetOrigin();
         }
 
         // 1) убираем тело прежнего ника (headless), если оно есть
-        BotManager.INSTANCE.remove(name);
+        if (bodyNick != null) BotManager.INSTANCE.remove(bodyNick);
+        bodyNick = null;
 
         // 2) возвращаем свою сессию и заходим обратно
         after(20, () -> MeteorExecutor.execute(() -> {
             try {
                 if (session != null) Account.setSession(session);
                 mc().execute(() -> {
+                    if (gen != generation) return;
                     if (backAddr != null) {
                         connectReal(backAddr, name);
                     } else {
-                        mc().disconnect(Text.literal("back"));
+                        leaveWorld();
+                        BotModules.restoreOrigin();
+                        botModulesActive = false;
+                        mc().setScreen(new TitleScreen());
                     }
                 });
             } catch (Throwable t) {
@@ -323,8 +407,25 @@ public final class BotSwap {
 
     // ---------------------------------------------------------------- helpers
 
+    /** Явно выходит из текущего мира (как кнопка Disconnect), чтобы сервер отпустил старый ник до нового захода. */
+    private static void leaveWorld() {
+        MinecraftClient c = mc();
+        if (c.world == null) return;
+        leaving = true;
+        try {
+            boolean single = c.isInSingleplayer();
+            c.world.disconnect(Text.literal("bot switch"));
+            if (single) c.disconnectWithSavingScreen();
+            else c.disconnectWithProgressScreen();
+        } finally {
+            leaving = false;
+        }
+    }
+
     private static void connectReal(String address, String label) {
         MinecraftClient c = mc();
+        leaveWorld();
+        connecting = true;
         ServerAddress sa = ServerAddress.parse(address);
         ServerInfo info = new ServerInfo(label, address, ServerInfo.ServerType.OTHER);
         ConnectScreen.connect(new MultiplayerScreen(new TitleScreen()), c, sa, info, false, null);

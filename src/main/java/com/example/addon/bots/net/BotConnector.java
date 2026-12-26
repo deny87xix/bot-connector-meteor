@@ -2,6 +2,7 @@ package com.example.addon.bots.net;
 
 import com.example.addon.AddonTemplate;
 import com.example.addon.bots.Bot;
+import com.example.addon.bots.BotManager;
 import com.example.addon.bots.sim.BotSim;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientRegistries;
@@ -18,6 +19,7 @@ import net.minecraft.network.listener.ClientPlayPacketListener;
 import net.minecraft.network.message.LastSeenMessageList;
 import net.minecraft.network.packet.Packet;
 import net.minecraft.network.packet.c2s.common.*;
+import net.minecraft.network.packet.c2s.config.AcceptCodeOfConductC2SPacket;
 import net.minecraft.network.packet.c2s.config.ReadyC2SPacket;
 import net.minecraft.network.packet.c2s.config.SelectKnownPacksC2SPacket;
 import net.minecraft.network.packet.c2s.login.EnterConfigurationC2SPacket;
@@ -73,10 +75,10 @@ public final class BotConnector {
                 host = host.substring(0, idx).trim();
             }
 
-            bot.set(Bot.State.CONNECTING, "resolving " + host + " ...");
+            if (!advance(bot, Bot.State.CONNECTING, "resolving " + host + " ...")) return;
             InetSocketAddress addr = new InetSocketAddress(host, port);
             if (addr.isUnresolved()) {
-                bot.set(Bot.State.ERROR, "cannot resolve address: " + host);
+                advance(bot, Bot.State.ERROR, "cannot resolve address: " + host);
                 return;
             }
 
@@ -86,15 +88,29 @@ public final class BotConnector {
             // [VERSION-SENSITIVE] статический connect(addr, useEpoll, connection)
             ClientConnection.connect(addr, NetworkingBackend.remote(false), conn).syncUninterruptibly();
 
-            Session s = new Session(bot, conn);
-            bot.set(Bot.State.LOGIN, "handshake sent, waiting for login ...");
-
-            // [VERSION-SENSITIVE] connect(host, port, outboundState, inboundState, listener, transferred)
-            conn.connect(host, port, LoginStates.C2S, LoginStates.S2C, s.loginListener(), false);
-            conn.send(new LoginHelloC2SPacket(bot.name, bot.uuid));
+            // synchronized вместе с BotManager.close: если бота остановили, пока шло подключение, не заходим
+            synchronized (bot) {
+                if (!advance(bot, Bot.State.LOGIN, "handshake sent, waiting for login ...")) {
+                    conn.disconnect(Text.literal("bot removed"));
+                    return;
+                }
+                Session s = new Session(bot, conn);
+                // [VERSION-SENSITIVE] connect(host, port, outboundState, inboundState, listener, transferred)
+                conn.connect(host, port, LoginStates.C2S, LoginStates.S2C, s.loginListener(), false);
+                s.send(new LoginHelloC2SPacket(bot.name, bot.uuid));
+            }
         } catch (Throwable t) {
             AddonTemplate.LOG.warn("[Bot {}] connect failed", bot.name, t);
-            bot.set(Bot.State.ERROR, "connect error: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            advance(bot, Bot.State.ERROR, "connect error: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    /** Меняет состояние, только если бота не остановили и не заменили новым. */
+    private static boolean advance(Bot bot, Bot.State state, String status) {
+        synchronized (bot) {
+            if (bot.userStopped || BotManager.INSTANCE.get(bot.name) != bot) return false;
+            bot.set(state, status);
+            return true;
         }
     }
 
@@ -143,7 +159,7 @@ public final class BotConnector {
         final Bot bot;
         final ClientConnection conn;
         // [VERSION-SENSITIVE] накопитель динамических реестров из configuration-фазы
-        final ClientRegistries registries = new ClientRegistries();
+        volatile ClientRegistries registries = new ClientRegistries();
 
         Session(Bot bot, ClientConnection conn) { this.bot = bot; this.conn = conn; }
 
@@ -258,6 +274,11 @@ public final class BotConnector {
                 send(new KeepAliveC2SPacket(k.getId()));
             } else if (p instanceof CommonPingS2CPacket pg) {
                 send(new CommonPongC2SPacket(pg.getParameter()));
+            } else if (p instanceof CodeOfConductS2CPacket) {
+                String text = p.toString();
+                bot.log.add("сервер прислал Code of Conduct, бот принимает его автоматически: "
+                    + text.substring(0, Math.min(300, text.length())));
+                send(AcceptCodeOfConductC2SPacket.INSTANCE);
             } else if (p instanceof SelectKnownPacksS2CPacket) {
                 send(new SelectKnownPacksC2SPacket(List.of()));
             } else if (p instanceof ResourcePackSendS2CPacket rp) {
@@ -271,7 +292,8 @@ public final class BotConnector {
                 // [VERSION-SENSITIVE]
                 registries.putTags(t.getGroups());
             } else if (p instanceof ReadyS2CPacket) {
-                toPlay();
+                // Как ванильный клиент: реестры и теги собираются на главном потоке, а не на сетевом.
+                BotManager.INSTANCE.runOnTick(this::toPlay);
             } else if (p instanceof DisconnectS2CPacket d) {
                 fail("config disconnect: " + d.reason().getString());
             } else if (p instanceof ServerTransferS2CPacket) {
@@ -280,6 +302,7 @@ public final class BotConnector {
         }
 
         void toPlay() {
+            if (!conn.isOpen()) return;
             try {
                 // [VERSION-SENSITIVE] сборка менеджера реестров и привязка play-кодеков
                 DynamicRegistryManager.Immutable regs = registries.createRegistryManager(
@@ -302,6 +325,20 @@ public final class BotConnector {
             }
         }
 
+        /**
+         * Прокси переводит игрока на другой сервер: play -> configuration. Выполняется на главном потоке,
+         * чтобы тик бота не отправил play-пакет уже после смены состояния.
+         */
+        void reconfigure() {
+            if (!conn.isOpen()) return;
+            bot.sim = null;
+            bot.set(Bot.State.CONFIG, "reconfiguring ...");
+            registries = new ClientRegistries();
+            conn.transitionInbound(ConfigurationStates.S2C, configListener());
+            send(AcknowledgeReconfigurationC2SPacket.INSTANCE);
+            conn.transitionOutbound(ConfigurationStates.C2S);
+        }
+
         // ------------------------------------------------------------ PLAY
 
         void onPlay(Packet<?> p) {
@@ -314,6 +351,12 @@ public final class BotConnector {
                 send(new KeepAliveC2SPacket(k.getId()));
             } else if (p instanceof CommonPingS2CPacket pg) {
                 send(new CommonPongC2SPacket(pg.getParameter()));
+            } else if (p instanceof EnterReconfigurationS2CPacket) {
+                BotManager.INSTANCE.runOnTick(this::reconfigure);
+            } else if (p instanceof CookieRequestS2CPacket c) {
+                send(new CookieResponseC2SPacket(c.key(), null));
+            } else if (p instanceof ServerTransferS2CPacket) {
+                fail("server transfer is not supported");
             } else if (p instanceof GameJoinS2CPacket j) {
                 if (sim != null) sim.onJoin(j.playerEntityId(), j.commonPlayerSpawnInfo().dimensionType().value());
                 bot.set(Bot.State.ONLINE, "joined the game as " + bot.name);
@@ -361,7 +404,8 @@ public final class BotConnector {
         void echo(String msg) {
             MinecraftClient c = mc();
             c.execute(() -> {
-                if (c.inGameHud != null) {
+                // Вне мира чат не трогаем: сообщения остаются в логе бота.
+                if (c.inGameHud != null && c.player != null) {
                     c.inGameHud.getChatHud().addMessage(Text.literal("§7[Bot §a" + bot.name + "§7] " + msg));
                 }
             });
